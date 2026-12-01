@@ -223,6 +223,25 @@ def test_suppression_list_lifecycle(firewall):
     assert apply.call_count == 4
 
 
+def test_suppression_rule_line_endings(firewall):
+    config, apply = firewall
+    module = pfsense_suricata_suppress
+    name = "newline_test"
+    lines = ["# Local test rule", "suppress gen_id 1, sig_id 1000001", ""]
+    expected = "\r\n".join(lines)
+
+    result = invoke(module, name=name, rules=expected)
+    assert result["changed"]
+    assert result["diff"]["after"]["rules"] == expected
+    assert base64.b64decode(suricata_config(config).findtext("suppress/item/suppresspassthru")) == expected.encode("utf-8")
+    original = config.read_bytes()
+
+    for rules in ("\n".join(lines), "\r".join(lines), lines[0] + "\r\n" + lines[1] + "\n", expected):
+        assert not invoke(module, name=name, rules=rules)["changed"]
+        assert config.read_bytes() == original
+    apply.assert_called_once()
+
+
 def test_suppression_list_without_stored_rules(firewall):
     config, unused_apply = firewall
     tree = ElementTree.parse(config)

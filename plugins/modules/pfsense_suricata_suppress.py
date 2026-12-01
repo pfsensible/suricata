@@ -34,6 +34,7 @@ options:
   rules:
     description:
       - Full contents of the suppression list, with one rule per line.
+      - Line endings are normalized to CRLF before the rules are stored.
       - Omit this option to preserve the existing rules, or pass an empty string to clear them.
     type: str
   state:
