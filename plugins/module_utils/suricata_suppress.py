@@ -18,10 +18,6 @@ SURICATA_SUPPRESS_ARGUMENT_SPEC = dict(
     rules=dict(type="str"),
 )
 
-# replacement strings
-WINDOWS_LINE_ENDING = "\r\n"
-UNIX_LINE_ENDING = "\n"
-
 
 class PFSenseSuricataSuppressModule(PFSenseModuleBase):
     """module managing pfsense suricata suppression lists"""
@@ -56,8 +52,9 @@ class PFSenseSuricataSuppressModule(PFSenseModuleBase):
             self._get_ansible_param(obj, "descr")
             rules = self.params.get("rules")
             if rules is not None:
-                rules = rules.replace(UNIX_LINE_ENDING, WINDOWS_LINE_ENDING)
-                obj["suppresspassthru"] = base64.b64encode(rules.encode()).decode()
+                # Match the line endings posted by the pfSense suppression editor.
+                rules = rules.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+                obj["suppresspassthru"] = base64.b64encode(rules.encode("utf-8")).decode("ascii")
 
         return obj
 
