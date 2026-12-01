@@ -47,6 +47,7 @@ issues: https://github.com/pfsensible/suricata/issues
 
 
 build_ignore:
+  - .github
   - .gitignore
   - .travis.yml
   - '*.tar.gz'
