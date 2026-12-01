@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 
-# Copyright: (c) 2020, Orion Poplawski <orion@nwra.com>
+# Copyright: (c) 2026, Orion Poplawski <orion@nwra.com>
 # Copyright: (c) 2019, Frederic Bor <frederic.bor@wanadoo.fr>
 # GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
 
 from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
-import base64
 import re
 from ansible_collections.pfsensible.core.plugins.module_utils.module_base import PFSenseModuleBase
 
@@ -17,10 +16,6 @@ SURICATA_INTERFACE_ARGUMENT_SPEC = dict(
     descr=dict(type="str"),
     uuid=dict(type="int"),
 )
-
-# replacement strings
-WINDOWS_LINE_ENDING = "\r\n"
-UNIX_LINE_ENDING = "\n"
 
 
 class PFSenseSuricataInterfaceModule(PFSenseModuleBase):
