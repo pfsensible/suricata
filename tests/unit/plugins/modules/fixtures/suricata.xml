@@ -1,0 +1,15 @@
+<pfsense>
+  <version>24.0</version>
+  <installedpackages>
+    <package>
+      <name>suricata</name>
+    </package>
+    <suricata>
+      <config>
+        <log_to_systemlog>off</log_to_systemlog>
+        <log_to_systemlog_facility>local1</log_to_systemlog_facility>
+      </config>
+      <suppress/>
+    </suricata>
+  </installedpackages>
+</pfsense>
