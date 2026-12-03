@@ -17,6 +17,8 @@ description:
   - Configures global Suricata settings, including rule sources, update schedules, and logging.
 requirements:
   - The Suricata package must be installed on pfSense.
+notes:
+  - For enabled Suricata interfaces, disable checksum, TCP segmentation, and large receive offloading under System > Advanced > Networking.
 author: Orion Poplawski (@opoplawski)
 options:
   enable_etopen_rules:
@@ -103,6 +105,7 @@ options:
   autoruleupdatetime:
     description:
       - Start time for scheduled rule updates in 24-hour C(HH:MM) format.
+      - A time without a colon is also accepted and normalized before saving.
       - When initializing a new global configuration, the module uses C(00:17).
     type: str
   live_swap_updates:
@@ -180,6 +183,8 @@ commands:
     sample: ["update suricata_global set ..."]
 """
 
+import re
+
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.pfsensible.core.plugins.module_utils.module_config_base import PFSenseModuleConfigBase
 
@@ -225,27 +230,21 @@ SURICATA_GLOBAL_ARGUMENT_SPEC = dict(
     rule_categories_notify=dict(type="bool"),
 )
 
-# TODO - Check for validity - what parameters are actually required when creating a new suricata_global?
-SURICATA_GLOBAL_REQUIRED_IF = []
 REDACTED_CREDENTIAL = "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"
-
-# TODO - Review this for clues for input validation.  Search for functions in the below require_once files in /etc and /usr/local/pfSense/include
-PHP_VALIDATION = r"""
-require_once("guiconfig.inc");
-require_once("/usr/local/pkg/suricata/suricata.inc");
+SURICATA_GLOBAL_BOOL_VALUES = {name: ("off", "on") for name, spec in SURICATA_GLOBAL_ARGUMENT_SPEC.items() if spec["type"] == "bool"}
 
 
+def _validate_update_time(module, value):
+    if value and not re.fullmatch(r"([01]?[0-9]|2[0-3]):?[0-5][0-9]", value):
+        raise ValueError("autoruleupdatetime must be a valid 24-hour time (HH:MM).")
 
-"""
 
-# TODO - Add validation and parsing methods for parameters that require it
-SURICATA_GLOBAL_ARG_ROUTE = dict(
-    # TODO - These are just examples
-    #    authorizedkeys=dict(parse=p2o_ssh_pub_key),
-    #    password=dict(validate=validate_password),
-)
+def _parse_update_time(module, name, params, obj):
+    value = params[name].replace(":", "")
+    obj[name] = "{0}:{1}".format(value[:-2].zfill(2), value[-2:]) if value else ""
 
-# TODO - Check for validity - what are default values when creating a new suricata_global
+
+# Defaults apply only when the Suricata global configuration is missing.
 SURICATA_GLOBAL_CREATE_DEFAULT = dict(
     etopen_custom_rule_url="",
     etpro_custom_rule_url="",
@@ -268,93 +267,74 @@ SURICATA_GLOBAL_CREATE_DEFAULT = dict(
 SURICATA_GLOBAL_PHP_COMMAND_SET = r"""
 require_once("/usr/local/pkg/suricata/suricata.inc");
 
-// If any rule sets are being turned off, then remove them
-// from the active rules section of each interface.  Start
-// by building an arry of prefixes for the disabled rules.
-$disabled_rules = array();
-$disable_ips_policy = false;
-if (config_get_path('installedpackages/suricata/config/0/enable_vrt_rules') == 'off') {
-        $disabled_rules[] = VRT_FILE_PREFIX;
-        $disable_ips_policy = true;
+$settings = config_get_path('installedpackages/suricata/config/0', []);
+$rule_path = 'installedpackages/suricata/rule';
+$rule_sources = [
+    'enable_vrt_rules' => VRT_FILE_PREFIX,
+    'snortcommunityrules' => GPL_FILE_PREFIX,
+    'enable_etopen_rules' => ET_OPEN_FILE_PREFIX,
+    'enable_etpro_rules' => ET_PRO_FILE_PREFIX,
+    'enable_feodo_botnet_c2_rules' => 'feodotracker',
+    'enable_abuse_ssl_blacklist_rules' => 'sslblacklist_tls_cert',
+    'enable_extra_rules' => EXTRARULE_FILE_PREFIX,
+];
+
+$disabled_prefixes = [];
+foreach ($rule_sources as $setting => $prefix) {
+    if (($settings[$setting] ?? null) === 'off') {
+        $disabled_prefixes[] = $prefix;
+    }
 }
-if (config_get_path('installedpackages/suricata/config/0/snortcommunityrules') == 'off')
-        $disabled_rules[] = GPL_FILE_PREFIX;
-if (config_get_path('installedpackages/suricata/config/0/enable_etopen_rules') == 'off')
-        $disabled_rules[] = ET_OPEN_FILE_PREFIX;
-if (config_get_path('installedpackages/suricata/config/0/enable_etpro_rules') == 'off')
-        $disabled_rules[] = ET_PRO_FILE_PREFIX;
 
-if (config_get_path('installedpackages/suricata/config/0/enable_feodo_botnet_c2_rules') == 'off')
-        $disabled_rules[] = "feodotracker";
-if (config_get_path('installedpackages/suricata/config/0/enable_abuse_ssl_blacklist_rules') == 'off')
-        $disabled_rules[] = "sslblacklist_tls_cert";
-
-if (empty($enabled_extra_rules))
-        $disabled_rules[] = EXTRARULE_FILE_PREFIX;
-
-// Now walk all the configured interface rulesets and remove
-// any matching the disabled ruleset prefixes.
-foreach (config_get_path('installedpackages/suricata/rule', []) as $idx => &$iface) {
-        // Disable Snort IPS policy if Snort rules are disabled
-        if ($disable_ips_policy) {
-                $iface['ips_policy_enable'] = 'off';
-                unset($iface['ips_policy']);
+$original_rules = config_get_path($rule_path, []);
+if ($disabled_prefixes) {
+    $rules = $original_rules;
+    foreach ($rules as &$iface) {
+        if (($settings['enable_vrt_rules'] ?? null) === 'off') {
+            $iface['ips_policy_enable'] = 'off';
+            unset($iface['ips_policy']);
+        }
+        if (!isset($iface['rulesets'])) {
+            continue;
         }
         $enabled_rules = explode("||", $iface['rulesets']);
-        foreach ($enabled_rules as $k => $v) {
-                foreach ($disabled_rules as $d) {
-                        if (strpos(trim($v), $d) !== false) {
-                                unset($enabled_rules[$k]);
-                                continue;
-                        } elseif (!empty($enabled_extra_rules)) {
-                                foreach ($enabled_extra_rules as $exrule) {
-                                        if (strpos(trim($v), EXTRARULE_FILE_PREFIX . $exrule)) {
-                                                unset($enabled_rules[$k]);
-                                                continue 2;
-                                        }
-                                }
-                        }
+        foreach ($enabled_rules as $key => $ruleset) {
+            foreach ($disabled_prefixes as $prefix) {
+                if (strpos(ltrim($ruleset), $prefix) === 0) {
+                    unset($enabled_rules[$key]);
+                    break;
                 }
+            }
         }
         $iface['rulesets'] = implode("||", $enabled_rules);
-        config_set_path("installedpackages/suricata/rule/{$idx}", $iface);
-}
-// Release the config array reference we used
-unset($iface);
-
-// If deprecated rules should be removed, then do it
-if (config_get_path('installedpackages/suricata/config/0/hide_deprecated_rules') == "on") {
-        syslog(LOG_NOTICE, gettext("[Suricata] Hide Deprecated Rules is enabled.  Removing obsoleted rules categories."));
-        suricata_remove_dead_rules();
+    }
+    unset($iface);
+    if ($original_rules !== $rules) {
+        config_set_path($rule_path, $rules);
+    }
 }
 
-/* Check and adjust format of Rule Update Starttime string to add colon and leading zero if necessary */
-if ($_POST['autoruleupdatetime']) {
-        $pos = strpos($_POST['autoruleupdatetime'], ":");
-        if ($pos === false) {
-                $tmp = str_pad($_POST['autoruleupdatetime'], 4, "0", STR_PAD_LEFT);
-                $_POST['autoruleupdatetime'] = substr($tmp, 0, 2) . ":" . substr($tmp, -2);
-        }
-        config_set_path('installedpackages/suricata/config/0/autoruleupdatetime', str_pad(html_entity_decode(
-$_POST['autoruleupdatetime']), 4, "0", STR_PAD_LEFT));
+if (($settings['hide_deprecated_rules'] ?? null) === 'on') {
+    suricata_remove_dead_rules();
+}
+if ($original_rules !== config_get_path($rule_path, [])) {
+    write_config("Suricata pkg: updated rule categories after changing global settings.");
 }
 
-/* Toggle cron task for GeoIP database updates if setting was changed */
-if (config_get_path('installedpackages/suricata/config/0/autogeoipupdate') == 'on'
-    && !suricata_cron_job_exists("/usr/local/pkg/suricata/suricata_geoipupdate.php")) {
-        include("/usr/local/pkg/suricata/suricata_geoipupdate.php");
-        install_cron_job("/usr/bin/nice -n20 /usr/local/bin/php-cgi -f /usr/local/pkg/suricata/suricata_geoipupdate.php", TRUE, 0, 0, 8, "*", "*", "root");
+$geoip_script = '/usr/local/pkg/suricata/suricata_geoipupdate.php';
+$geoip_updates = $settings['autogeoipupdate'] ?? null;
+if ($geoip_updates === 'on' && !suricata_cron_job_exists($geoip_script)) {
+    include($geoip_script);
+    install_cron_job("/usr/bin/nice -n20 /usr/local/bin/php-cgi -f {$geoip_script}", true, 0, 0, 8, "*", "*", "root");
+} elseif ($geoip_updates === 'off' && suricata_cron_job_exists($geoip_script)) {
+    install_cron_job($geoip_script, false);
 }
-elseif (config_get_path('installedpackages/suricata/config/0/autogeoipupdate') == 'off'
-        && suricata_cron_job_exists("/usr/local/pkg/suricata/suricata_geoipupdate.php"))
-        install_cron_job("/usr/local/pkg/suricata/suricata_geoipupdate.php", FALSE);
 
-/* create passlist and homenet file, then sync files */
 sync_suricata_package_config();
 """
 
 
-class PFSensesuricataGlobalModule(PFSenseModuleConfigBase):
+class PFSenseSuricataGlobalModule(PFSenseModuleConfigBase):
     """module managing pfsense suricata_global configuration"""
 
     ##############################
@@ -366,30 +346,26 @@ class PFSensesuricataGlobalModule(PFSenseModuleConfigBase):
         """return argument spec"""
         return SURICATA_GLOBAL_ARGUMENT_SPEC
 
+    ##############################
+    # init
+    #
     def __init__(self, module, pfsense=None):
-        super(PFSensesuricataGlobalModule, self).__init__(
+        super().__init__(
             module,
             pfsense,
+            name="pfsense_suricata_global",
             package="suricata",
             root="suricata",
             node="config",
-            arg_route=SURICATA_GLOBAL_ARG_ROUTE,
-            bool_style="on",
-            create_default=SURICATA_GLOBAL_CREATE_DEFAULT,
+            arg_route={"autoruleupdatetime": {"validate": _validate_update_time, "parse": _parse_update_time}},
+            bool_values=SURICATA_GLOBAL_BOOL_VALUES,
+            create_default=SURICATA_GLOBAL_CREATE_DEFAULT.copy(),
+            update_php=SURICATA_GLOBAL_PHP_COMMAND_SET,
         )
 
-    # bool_values=SURICATA_GLOBAL_BOOL_VALUES,
-
-    # TODO - Emit warning if needed:
-    # Suricata requires Hardware Checksum Offloading, Hardware TCP Segmentation Offloading, and Hardware Large Receive Offloading
-    # to be disabled under System > Advanced > Networking.
     ##############################
     # run
     #
-    def _update(self):
-        """make the target pfsense reload"""
-        return self.pfsense.phpshell(SURICATA_GLOBAL_PHP_COMMAND_SET)
-
     def commit_changes(self):
         # The previous key can predate the Ansible invocation.
         for side in ("before", "after"):
@@ -406,16 +382,14 @@ class PFSensesuricataGlobalModule(PFSenseModuleConfigBase):
         return super().format_cli_field(after, field, *args, **kwargs)
 
     @staticmethod
-    def _get_obj_name():
-        """return obj's name"""
-        return "suricata_global"
+    def fvalue_bool(value):
+        return "False" if value == "off" else PFSenseModuleConfigBase.fvalue_bool(value)
 
 
 def main():
-    module = AnsibleModule(argument_spec=SURICATA_GLOBAL_ARGUMENT_SPEC, required_if=SURICATA_GLOBAL_REQUIRED_IF, supports_check_mode=True)
+    module = AnsibleModule(argument_spec=SURICATA_GLOBAL_ARGUMENT_SPEC, supports_check_mode=True)
 
-    pfmodule = PFSensesuricataGlobalModule(module)
-    # Pass params for testing framework
+    pfmodule = PFSenseSuricataGlobalModule(module)
     pfmodule.run(module.params)
     pfmodule.commit_changes()
 
