@@ -66,6 +66,7 @@ def firewall(tmp_path, monkeypatch):
     monkeypatch.setattr(pfsense.PFSenseModule, "__init__", init)
     monkeypatch.setattr(pfsense.PFSenseModule, "write_config", write_config)
     monkeypatch.setattr(pfsense.PFSenseModule, "phpshell", apply)
+    monkeypatch.setattr(pfsense.PFSenseModule, "php", Mock(return_value=39530))
     monkeypatch.setattr(AnsibleModule, "exit_json", exit_json)
     monkeypatch.setattr(AnsibleModule, "fail_json", fail_json)
     return config, apply
@@ -175,6 +176,269 @@ def test_interface_check_mode(firewall):
     assert result["diff"]["after"]["interface"] == "lan"
     assert config.read_bytes() == before
     apply.assert_not_called()
+
+
+def test_interface_start_without_configuration_changes(firewall):
+    config, apply = firewall
+    module = pfsense_suricata_interface
+    invoke(module, interface="lan", uuid=12345, enable=True)
+    before = config.read_bytes()
+    apply.reset_mock()
+    php = pfsense.PFSenseModule.php
+    php.side_effect = [{"changed": True}, {"changed": True}, {"changed": False}]
+
+    result = invoke(module, interface="lan", start=True, _ansible_check_mode=True)
+    assert result["changed"]
+    assert result["commands"] == ["start suricata_interface 'lan'"]
+    assert "suricata_is_running(" in php.call_args.args[0]
+    assert "suricata_start(" not in php.call_args.args[0]
+
+    result = invoke(module, interface="lan", start=True)
+    assert result["changed"]
+    assert result["commands"] == ["start suricata_interface 'lan'"]
+    assert "suricata_start(" in php.call_args.args[0]
+    assert not invoke(module, interface="lan", start=True)["changed"]
+    assert config.read_bytes() == before
+    apply.assert_not_called()
+
+
+def test_interface_saves_enabled_configuration_before_starting(firewall):
+    config, apply = firewall
+
+    def start(php):
+        rule = suricata_config(config).find("rule")
+        assert rule.findtext("interface") == "lan"
+        assert rule.findtext("enable") == "on"
+        assert rule.find("start") is None
+        assert "suricata_start(" in php
+        apply.assert_called_once()
+        return {"changed": True}
+
+    pfsense.PFSenseModule.php.side_effect = start
+    result = invoke(pfsense_suricata_interface, interface="lan", uuid=12345, enable=True, start=True)
+    assert result["changed"]
+    assert result["commands"][-1] == "start suricata_interface 'lan'"
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"state": "absent"}, "start requires state=present."),
+        ({"enable": False}, "start requires an enabled Suricata interface. Set enable=true to enable it."),
+    ],
+)
+def test_interface_start_rejects_incompatible_settings(firewall, params, message):
+    config, apply = firewall
+    before = config.read_bytes()
+    with set_module_args(dict(interface="lan", start=True, **params)), pytest.raises(AnsibleFailJson) as result:
+        pfsense_suricata_interface.main()
+
+    assert result.value.args[0]["msg"] == message
+    pfsense.PFSenseModule.php.assert_not_called()
+    assert config.read_bytes() == before
+    apply.assert_not_called()
+
+
+def test_interface_resolves_existing_entry_by_name(firewall):
+    config, apply = firewall
+    tree = ElementTree.parse(config)
+    interfaces = ElementTree.SubElement(tree.getroot(), "interfaces")
+    assigned = ElementTree.SubElement(interfaces, "opt1")
+    ElementTree.SubElement(assigned, "descr").text = "Guest network"
+    ElementTree.SubElement(assigned, "if").text = "ix0.20"
+    suricata = tree.find("installedpackages/suricata")
+    rule = ElementTree.SubElement(suricata, "rule")
+    ElementTree.SubElement(rule, "interface").text = "opt1"
+    ElementTree.SubElement(rule, "descr").text = "DMZ"
+    ElementTree.SubElement(rule, "uuid").text = "12345"
+    tree.write(config)
+    original = config.read_bytes()
+
+    module = pfsense_suricata_interface
+    for name in ("opt1", "OPT1", "Guest Network", "ix0.20", "DMZ"):
+        result = invoke(module, interface=name, _ansible_check_mode=True)
+        assert not result["changed"]
+        assert (result["interface"], result["interface_dev"], result["uuid"]) == ("opt1", "ix0.20", "12345")
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+    result = invoke(module, interface="DMZ", enable_eve_log=True)
+    assert result["changed"]
+    assert result["diff"]["before"]["uuid"] == "12345"
+    rules = suricata_config(config).findall("rule")
+    assert [rule.findtext("interface") for rule in rules] == ["opt1"]
+    assert rules[0].findtext("enable_eve_log") == "on"
+
+    result = invoke(module, interface="Guest Network", state="absent", _ansible_check_mode=True)
+    assert result["changed"]
+    assert result["diff"]["before"]["interface"] == "opt1"
+    assert len(suricata_config(config).findall("rule")) == 1
+    apply.assert_called_once()
+
+
+@pytest.mark.parametrize("existing_rule", (False, True))
+def test_interface_allocates_missing_uuid(firewall, existing_rule):
+    config, apply = firewall
+    tree = ElementTree.parse(config)
+    suricata = tree.find("installedpackages/suricata")
+    ElementTree.SubElement(suricata, "rule")
+    if existing_rule:
+        rule = ElementTree.SubElement(suricata, "rule")
+        ElementTree.SubElement(rule, "interface").text = "lan"
+    tree.write(config)
+    original = config.read_bytes()
+
+    module = pfsense_suricata_interface
+    result = invoke(module, interface="lan", _ansible_check_mode=True)
+    assert result["changed"]
+    assert result["uuid"] == "39530"
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+    result = invoke(module, interface="lan")
+    assert result["changed"]
+    rules = suricata_config(config).findall("rule")
+    assert [rule.findtext("interface") for rule in rules] == ["lan"]
+    assert result["uuid"] == rules[0].findtext("uuid") == "39530"
+    result = invoke(module, interface="lan")
+    assert not result["changed"]
+    assert result["uuid"] == "39530"
+    assert pfsense.PFSenseModule.php.call_count == 2
+    apply.assert_called_once()
+
+
+def test_interface_rejects_ambiguous_suricata_description(firewall):
+    config, apply = firewall
+    tree = ElementTree.parse(config)
+    suricata = tree.find("installedpackages/suricata")
+    for name in ("opt1", "opt2"):
+        rule = ElementTree.SubElement(suricata, "rule")
+        ElementTree.SubElement(rule, "interface").text = name
+        ElementTree.SubElement(rule, "descr").text = "DMZ"
+    tree.write(config)
+    original = config.read_bytes()
+
+    with set_module_args(dict(interface="DMZ")), pytest.raises(AnsibleFailJson) as result:
+        pfsense_suricata_interface.main()
+
+    assert result.value.args[0]["msg"] == "Interface name 'DMZ' is ambiguous. Use one of these interface identifiers: opt1, opt2."
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+
+def test_interface_settings_round_trip(firewall):
+    config, apply = firewall
+    module = pfsense_suricata_interface
+    settings = dict(
+        interface="lan",
+        enable="on",
+        enable_http_log="off",
+        enable_eve_log=True,
+        eve_output_type="syslog",
+        eve_systemlog_priority="notice",
+        dns_state_memcap="524288",
+        host_memcap=33554432,
+        reassembly_memcap=134217728,
+        max_pcap_log_files=12,
+        rulesets=["emerging-dns.rules", "emerging-web_client.rules"],
+        rule_sid_off="1:2000001||1:2000002",
+        smtp_parser_compute_body_md5=True,
+        suppresslistname="lan_suppression",
+    )
+    expected = dict(
+        enable_http_log="off",
+        enable_eve_log="on",
+        eve_output_type="syslog",
+        eve_systemlog_priority="notice",
+        dns_state_memcap="524288",
+        host_memcap="33554432",
+        reassembly_memcap="134217728",
+        max_pcap_log_files="12",
+        rulesets="emerging-dns.rules||emerging-web_client.rules",
+        rule_sid_off="1:2000001||1:2000002",
+        smtp_parser_compute_body_md5="on",
+        suppresslistname="lan_suppression",
+    )
+
+    result = invoke(module, **settings)
+    assert result["changed"]
+    rule = suricata_config(config).find("rule")
+    assert {key: rule.findtext(key) for key in expected} == expected
+    assert {key: result["diff"]["after"][key] for key in expected} == expected
+    assert "$rebuild_rules = true;" in apply.call_args.args[0]
+
+    original = config.read_bytes()
+    alternate_settings = {**settings, "rulesets": expected["rulesets"], "rule_sid_off": ["1:2000001", "1:2000002"]}
+    assert not invoke(module, **alternate_settings)["changed"]
+    assert not invoke(module, interface="lan")["changed"]
+    assert config.read_bytes() == original
+    apply.assert_called_once()
+
+    changes = dict(interface="lan", enable_eve_log=False, rule_sid_off=[], suppresslistname="")
+    result = invoke(module, **changes, _ansible_check_mode=True)
+    assert result["changed"]
+    assert result["diff"]["before"]["enable_eve_log"] == "on"
+    assert result["diff"]["after"]["enable_eve_log"] == "off"
+    assert result["diff"]["after"]["rulesets"] == expected["rulesets"]
+    assert "suppresslistname=" in result["commands"][0]
+    assert config.read_bytes() == original
+    apply.assert_called_once()
+
+    assert invoke(module, **changes)["changed"]
+    rule = suricata_config(config).find("rule")
+    assert rule.findtext("enable_eve_log") == "off"
+    assert rule.findtext("rule_sid_off") == ""
+    assert rule.find("suppresslistname") is None
+    assert not invoke(module, **changes)["changed"]
+
+
+def test_interface_settings_use_package_xml_formats(firewall):
+    config, apply = firewall
+    module = pfsense_suricata_interface
+    args = dict(
+        interface="lan",
+        configpassthru="# Local interface config\r\n",
+        eve_log_ethernet=True,
+        eve_log_tls_extended_fields=["subject", "issuer"],
+        eve_output_socket="/var/run/eve.sock",
+        def_dnp3_ports="dnp3_ports",
+        iplist_files=["reputation.list"],
+        libhtp_policy=[
+            dict(
+                name="default",
+                bind_to="all",
+                personality="IDS",
+                request_body_limit=4096,
+                response_body_limit=0,
+                meta_field_limit=18432,
+                double_decode_path=False,
+                double_decode_query=False,
+                uri_include_all=True,
+            )
+        ],
+    )
+    result = invoke(module, **args)
+    assert result["changed"]
+    rule = suricata_config(config).find("rule")
+    assert base64.b64decode(rule.findtext("configpassthru")).decode() == "# Local interface config\n"
+    assert result["diff"]["after"]["configpassthru"] == "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"
+    assert "# Local interface config" not in repr(result)
+    assert rule.findtext("eve_log_ethernet") == "yes"
+    assert rule.findtext("eve_log_tls_extended_fields") == "subject, issuer"
+    assert base64.b64decode(rule.findtext("eve_output_socket")).decode() == args["eve_output_socket"]
+    assert rule.findtext("def_DNP3_PORTS") == "dnp3_ports"
+    assert rule.findtext("iplist_files/item") == "reputation.list"
+    assert rule.findtext("libhtp_policy/item/response-body-limit") == "0"
+    assert rule.findtext("libhtp_policy/item/double-decode-path") == "no"
+    assert rule.findtext("libhtp_policy/item/uri-include-all") == "yes"
+    assert not invoke(module, **args)["changed"]
+    apply.assert_called_once()
+
+    assert invoke(module, interface="lan", iplist_files=[])["changed"]
+    rule = suricata_config(config).find("rule")
+    assert rule.find("iplist_files") is None
+    assert rule.findtext("libhtp_policy/item/name") == "default"
+    assert not invoke(module, interface="lan", iplist_files=[])["changed"]
 
 
 def test_suppression_list_lifecycle(firewall):
