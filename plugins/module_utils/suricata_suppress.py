@@ -10,6 +10,7 @@ __metaclass__ = type
 import base64
 import re
 from ansible_collections.pfsensible.core.plugins.module_utils.module_base import PFSenseModuleBase
+from ansible_collections.pfsensible.core.plugins.module_utils.pfsense import PFSenseModule
 
 SURICATA_SUPPRESS_ARGUMENT_SPEC = dict(
     state=dict(default="present", choices=["present", "absent"]),
@@ -17,6 +18,12 @@ SURICATA_SUPPRESS_ARGUMENT_SPEC = dict(
     descr=dict(type="str"),
     rules=dict(type="str"),
 )
+
+
+def _parse_rules(module, name, params, obj):
+    # Match the line endings posted by the pfSense suppression editor.
+    rules = params[name].replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    obj[name] = base64.b64encode(rules.encode("utf-8")).decode("ascii")
 
 
 class PFSenseSuricataSuppressModule(PFSenseModuleBase):
@@ -31,36 +38,29 @@ class PFSenseSuricataSuppressModule(PFSenseModuleBase):
     # init
     #
     def __init__(self, module, pfsense=None):
-        super(PFSenseSuricataSuppressModule, self).__init__(module, pfsense)
-        self.name = "pfsense_suricata_suppress"
-        self.obj = dict()
-
-        pkgs_elt = self.pfsense.get_element("installedpackages")
-        self.suricata = pkgs_elt.find("suricata") if pkgs_elt is not None else None
-        self.root_elt = self.suricata.find("suppress") if self.suricata is not None else None
-        if self.root_elt is None:
-            self.module.fail_json(msg="Unable to find suppression list XML configuration entry. Are you sure suricata is installed?")
+        if pfsense is None:
+            pfsense = PFSenseModule(module)
+        root = "installedpackages/suricata/suppress"
+        # Older core releases expect all intermediate XML elements to exist.
+        if pfsense.root.find(root) is None:
+            module.fail_json(msg="Unable to find suppression list XML configuration entry. Are you sure suricata is installed?")
+        super().__init__(
+            module,
+            pfsense,
+            name="pfsense_suricata_suppress",
+            root=root,
+            node="item",
+            key="name",
+            arg_route={"rules": {"parse": _parse_rules}},
+            map_param=[("rules", "suppresspassthru")],
+            create_default={"descr": "", "suppresspassthru": ""},
+            update_php='require_once("suricata/suricata.inc");\nsync_suricata_package_config();',
+        )
 
     ##############################
     # params processing
     #
-    def _params_to_obj(self):
-        """return a dict from module params"""
-        obj = dict()
-        obj["name"] = self.params["name"]
-        if self.params["state"] == "present":
-            self._get_ansible_param(obj, "descr")
-            rules = self.params.get("rules")
-            if rules is not None:
-                # Match the line endings posted by the pfSense suppression editor.
-                rules = rules.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-                obj["suppresspassthru"] = base64.b64encode(rules.encode("utf-8")).decode("ascii")
-
-        return obj
-
     def _validate_params(self):
-        """do some extra checks on input parameters"""
-        # check name
         if re.search(r"[^a-zA-Z0-9_]", self.params["name"]) is not None:
             self.module.fail_json(msg="The field 'name' contains invalid characters.")
 
@@ -68,18 +68,8 @@ class PFSenseSuricataSuppressModule(PFSenseModuleBase):
     # XML processing
     #
     def _copy_and_add_target(self):
-        """create the XML target_elt"""
-        self.obj.setdefault("descr", "")
-        self.obj.setdefault("suppresspassthru", "")
         super()._copy_and_add_target()
-        self.diff["after"] = self._decode_rules(self.diff["after"])
-
-    def _copy_and_update_target(self):
-        """update the XML target_elt"""
-        before, changed = super()._copy_and_update_target()
-        self.diff["before"] = self._decode_rules(before)
-        self.diff["after"] = self._decode_rules(self.diff["after"])
-        return self.diff["before"], changed
+        self.diff["after"] = self.pfsense.element_to_dict(self.target_elt)
 
     @staticmethod
     def _decode_rules(config):
@@ -88,44 +78,22 @@ class PFSenseSuricataSuppressModule(PFSenseModuleBase):
             decoded["rules"] = base64.b64decode(decoded.pop("suppresspassthru") or "").decode()
         return decoded
 
-    def _create_target(self):
-        """create the XML target_elt"""
-        this_elt = self.pfsense.new_element("item")
-        return this_elt
-
-    def _find_target(self):
-        """find the XML target_elt"""
-        result = self.root_elt.findall("item[name='{0}']".format(self.obj["name"]))
-        if len(result) == 1:
-            return result[0]
-        elif len(result) > 1:
-            self.module.fail_json(msg="Found multiple suppress items for name {0}.".format(self.obj["name"]))
-        else:
-            return None
-
     ##############################
     # run
     #
-    def _update(self):
-        """make the target pfsense reload suricata"""
-        return self.pfsense.phpshell("""require_once("suricata/suricata.inc");
-sync_suricata_package_config();""")
+    def _run_post(self):
+        if self.params["state"] == "present":
+            for side in ("before", "after"):
+                self.diff[side] = self._decode_rules(self.diff[side])
 
     ##############################
     # Logging
     #
     def _log_fields(self, before=None):
-        """generate pseudo-CLI command fields parameters to create an obj"""
-        values = ""
-        after = self.diff["after"]
+        after = self._decode_rules(self.diff["after"])
         if before is None:
-            values += self.format_cli_field(after, "descr")
-            values += self.format_cli_field(after, "rules")
-        else:
-            values += self.format_updated_cli_field(after, before, "descr", add_comma=(values))
-            values += self.format_updated_cli_field(after, before, "rules", add_comma=(values))
+            return self.format_cli_field(after, "descr") + self.format_cli_field(after, "rules")
+        before = self._decode_rules(before)
+        values = self.format_updated_cli_field(after, before, "descr", add_comma=False)
+        values += self.format_updated_cli_field(after, before, "rules", add_comma=bool(values))
         return values
-
-    def _get_obj_name(self):
-        """return obj's name"""
-        return "'{0}'".format(self.obj["name"])
