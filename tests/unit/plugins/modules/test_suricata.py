@@ -99,6 +99,36 @@ def test_global_settings_partial_update(firewall):
     apply.assert_called_once()
     assert "sync_suricata_package_config();" in apply.call_args.args[0]
 
+    result = invoke(pfsense_suricata_global, log_to_systemlog=False)
+    assert result["changed"]
+    assert result["diff"]["after"]["log_to_systemlog"] == "off"
+    assert "log_to_systemlog=False" in result["commands"][0]
+    assert not invoke(pfsense_suricata_global, log_to_systemlog=False)["changed"]
+    assert apply.call_count == 2
+
+
+def test_global_rule_update_time(firewall):
+    config, apply = firewall
+    module = pfsense_suricata_global
+    original = config.read_bytes()
+
+    result = invoke(module, autoruleupdatetime="217", _ansible_check_mode=True)
+    assert result["diff"]["after"]["autoruleupdatetime"] == "02:17"
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+    assert invoke(module, autoruleupdatetime="217")["changed"]
+    assert suricata_config(config).findtext("config/autoruleupdatetime") == "02:17"
+    assert not invoke(module, autoruleupdatetime="02:17")["changed"]
+
+    before = config.read_bytes()
+    with set_module_args(dict(autoruleupdatetime="24:00")), pytest.raises(AnsibleFailJson) as result:
+        module.main()
+
+    assert result.value.args[0]["msg"] == "autoruleupdatetime must be a valid 24-hour time (HH:MM)."
+    assert config.read_bytes() == before
+    apply.assert_called_once()
+
 
 def test_global_settings_redact_maxmind_key(firewall):
     config, apply = firewall
