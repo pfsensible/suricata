@@ -10,7 +10,6 @@ __metaclass__ = type
 import base64
 import re
 from ansible_collections.pfsensible.core.plugins.module_utils.module_base import PFSenseModuleBase
-from ansible_collections.pfsensible.core.plugins.module_utils.pfsense import PFSenseModule
 
 SURICATA_SUPPRESS_ARGUMENT_SPEC = dict(
     state=dict(default="present", choices=["present", "absent"]),
@@ -38,17 +37,13 @@ class PFSenseSuricataSuppressModule(PFSenseModuleBase):
     # init
     #
     def __init__(self, module, pfsense=None):
-        if pfsense is None:
-            pfsense = PFSenseModule(module)
-        root = "installedpackages/suricata/suppress"
-        # Older core releases expect all intermediate XML elements to exist.
-        if pfsense.root.find(root) is None:
-            module.fail_json(msg="Unable to find suppression list XML configuration entry. Are you sure suricata is installed?")
         super().__init__(
             module,
             pfsense,
             name="pfsense_suricata_suppress",
-            root=root,
+            package="suricata",
+            root="suricata/suppress",
+            create_root=True,
             node="item",
             key="name",
             arg_route={"rules": {"parse": _parse_rules}},
