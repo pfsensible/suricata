@@ -517,6 +517,49 @@ def test_suppression_list_lifecycle(firewall):
     assert apply.call_count == 4
 
 
+@pytest.mark.parametrize("missing", ["suppress", "suricata"])
+def test_first_suppression_list(firewall, missing):
+    config, apply = firewall
+    module = pfsense_suricata_suppress
+    name = "lan_suppression"
+
+    tree = ElementTree.parse(config)
+    parent = tree.find("installedpackages")
+    if missing == "suppress":
+        parent = parent.find("suricata")
+    parent.remove(parent.find(missing))
+    tree.write(config)
+    original = config.read_bytes()
+
+    assert not invoke(module, name=name, state="absent")["changed"]
+    preview = invoke(module, name=name, _ansible_check_mode=True)
+    assert preview["changed"]
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+    result = invoke(module, name=name)
+    assert result["changed"]
+    assert result["diff"] == preview["diff"]
+    assert suricata_config(config).findtext("suppress/item/name") == name
+    assert not invoke(module, name=name)["changed"]
+    apply.assert_called_once()
+
+
+def test_suppression_list_requires_installed_package(firewall):
+    config, apply = firewall
+    tree = ElementTree.parse(config)
+    tree.getroot().remove(tree.find("installedpackages"))
+    tree.write(config)
+    original = config.read_bytes()
+
+    with set_module_args(dict(name="lan_suppression")), pytest.raises(AnsibleFailJson) as result:
+        pfsense_suricata_suppress.main()
+
+    assert "Are you sure" in result.value.args[0]["msg"]
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+
 def test_suppression_rule_line_endings(firewall):
     config, apply = firewall
     module = pfsense_suricata_suppress
