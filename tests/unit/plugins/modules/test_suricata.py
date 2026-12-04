@@ -22,6 +22,7 @@ from ansible_collections.community.internal_test_tools.tests.unit.plugins.module
 )
 from ansible_collections.pfsensible.core.plugins.module_utils import pfsense
 from ansible_collections.pfsensible.suricata.plugins.modules import (
+    pfsense_suricata_aggregate,
     pfsense_suricata_global,
     pfsense_suricata_interface,
     pfsense_suricata_suppress,
@@ -611,3 +612,97 @@ def test_invalid_identifier(firewall, module, field):
     assert result.value.args[0]["msg"] == f"The field '{field}' contains invalid characters."
     assert config.read_bytes() == before
     apply.assert_not_called()
+
+
+def test_aggregate_saves_and_syncs_once_before_starting(firewall, monkeypatch):
+    config, apply = firewall
+    original = config.read_bytes()
+    write_config = pfsense.PFSenseModule.write_config
+    writes = Mock()
+
+    def save(helper, descr):
+        writes()
+        write_config(helper, descr)
+
+    def php(command):
+        if "suricata_generate_id()" in command:
+            return 39530
+        if "suricata_start(" not in command:
+            return {"changed": True}
+        saved = suricata_config(config)
+        assert {rule.findtext("interface") for rule in saved.findall("rule")} == {"lan", "opt1"}
+        assert saved.findtext("suppress/item/name") == "lan_suppression"
+        apply.assert_called_once()
+        return {"changed": True}
+
+    monkeypatch.setattr(pfsense.PFSenseModule, "write_config", save)
+    pfsense.PFSenseModule.php.side_effect = php
+    module = pfsense_suricata_aggregate
+    args = dict(
+        suppression_lists=[dict(name="lan_suppression", rules="# Test list\n")],
+        interfaces=[
+            dict(interface="lan", descr="LAN", enable=True, suppresslistname="lan_suppression", start=True),
+            dict(interface="opt1", enable=True, configpassthru="# Secret setting\n", start=True),
+        ],
+        _ansible_diff=True,
+    )
+    preview = invoke(module, **args, _ansible_check_mode=True)
+    assert preview["changed"]
+    assert config.read_bytes() == original
+    writes.assert_not_called()
+    apply.assert_not_called()
+
+    result = invoke(module, **args)
+    assert result["changed"]
+    assert result["interfaces"][0]["descr"] == "LAN"
+    assert [item["interface"] for item in result["interfaces"]] == ["lan", "opt1"]
+    assert len({item["uuid"] for item in result["interfaces"]}) == 2
+    assert len(result["diff"]) == 3
+    assert result["diff"][2]["after"]["configpassthru"] == "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"
+    assert result["commands"][-1] == "start suricata_interface 'opt1'"
+    writes.assert_called_once()
+    apply.assert_called_once()
+    assert "$rebuild_rules = true;" in apply.call_args.args[0]
+
+    pfsense.PFSenseModule.php.side_effect = lambda command: {"changed": False}
+    unchanged = invoke(module, **args)
+    assert not unchanged["changed"]
+    assert unchanged["interfaces"] == result["interfaces"]
+    writes.assert_called_once()
+    apply.assert_called_once()
+
+
+def test_aggregate_rejects_duplicate_resolved_interfaces(firewall):
+    config, apply = firewall
+    original = config.read_bytes()
+    args = dict(
+        interfaces=[dict(interface="lan"), dict(interface="LAN")],
+        suppression_lists=[dict(name="test_list")],
+    )
+    with set_module_args(args), pytest.raises(AnsibleFailJson) as failure:
+        pfsense_suricata_aggregate.main()
+
+    assert "Duplicate Suricata interface" in failure.value.args[0]["msg"]
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+
+
+def test_aggregate_stale_snapshot_skips_sync_and_start(firewall, monkeypatch):
+    config, apply = firewall
+    original = config.read_bytes()
+
+    def reject_write(helper, descr):
+        helper.module.fail_json(msg="Configuration changed since this module read it", changed=False)
+
+    monkeypatch.setattr(pfsense.PFSenseModule, "write_config", reject_write)
+    args = dict(
+        interfaces=[dict(interface="lan", uuid=12345, enable=True, start=True)],
+        suppression_lists=[dict(name="test_list")],
+    )
+    with set_module_args(args), pytest.raises(AnsibleFailJson) as failure:
+        pfsense_suricata_aggregate.main()
+
+    assert not failure.value.args[0]["changed"]
+    assert config.read_bytes() == original
+    apply.assert_not_called()
+    pfsense.PFSenseModule.php.assert_not_called()
