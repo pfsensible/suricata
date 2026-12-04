@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 import base64
+import random
 import re
 from ansible_collections.pfsensible.core.plugins.module_utils.module_base import PFSenseModuleBase
 
@@ -59,6 +60,14 @@ RULE_BUILD_OPTIONS = (
     "modify_sid_file",
     "reject_sid_file",
 ) + RULE_LIST_OPTIONS
+
+
+def sync_suricata(pfsense, rebuild=False):
+    php = 'require_once("suricata/suricata.inc");\n'
+    if rebuild:
+        php += "global $rebuild_rules;\n$rebuild_rules = true;\n"
+    return pfsense.phpshell(php + "sync_suricata_package_config();")
+
 
 SURICATA_INTERFACE_ARGUMENT_SPEC = dict(
     state=dict(default="present", choices=["present", "absent"]),
@@ -563,8 +572,22 @@ class PFSenseSuricataInterfaceModule(PFSenseModuleBase):
             if self.obj.get("enable", saved_enable) != "on":
                 self.module.fail_json(msg="start requires an enabled Suricata interface. Set enable=true to enable it.")
         if "uuid" not in self.obj and (self.target_elt is None or not self.target_elt.findtext("uuid")):
-            self.obj["uuid"] = str(self.pfsense.php("require_once('/usr/local/pkg/suricata/suricata.inc'); echo json_encode(suricata_generate_id());"))
+            self.obj["uuid"] = self._generate_uuid()
+        elif "uuid" in self.obj and self.target_elt is not None and self.obj["uuid"] != self.target_elt.findtext("uuid"):
+            if self._find_target(search_key="uuid") is not None:
+                self.module.fail_json(msg=f"Suricata interface UUID {self.obj['uuid']} is already in use.")
         super()._add()
+
+    def _generate_uuid(self):
+        used = {rule.findtext("uuid") for rule in self.root_elt.findall("rule")}
+        candidate = str(self.pfsense.php("require_once('/usr/local/pkg/suricata/suricata.inc'); echo json_encode(suricata_generate_id());"))
+        if candidate not in used:
+            return candidate
+        # The PHP generator sees the saved config. A batch can have staged UUIDs as well.
+        available = [str(uuid) for uuid in range(1, 65536) if str(uuid) not in used]
+        if not available:
+            self.module.fail_json(msg="No available Suricata interface UUIDs.")
+        return random.choice(available)
 
     def _run_post(self):
         if self.result["changed"]:
@@ -580,24 +603,27 @@ class PFSenseSuricataInterfaceModule(PFSenseModuleBase):
             self.result["interface_dev"] = self.pfsense.get_interface_port(interface) if self.pfsense.interfaces is not None else None
             self.result["uuid"] = after["uuid"]
 
+        for side in ("before", "after"):
+            if self.diff[side].get("configpassthru"):
+                self.diff[side] = dict(self.diff[side], configpassthru=REDACTED_CONFIG)
+
+    def needs_rule_rebuild(self):
+        before, after = self.diff["before"], self.diff["after"]
+        return after.get("enable") == "on" and any(before.get(name) != after.get(name) for name in RULE_BUILD_OPTIONS)
+
     def _update(self):
         """Regenerate Suricata configuration and rebuild rules when needed."""
-        before, after = self.diff["before"], self.diff["after"]
-        rebuild = after.get("enable") == "on" and any(before.get(name) != after.get(name) for name in RULE_BUILD_OPTIONS)
-        php = 'require_once("suricata/suricata.inc");\n'
-        if rebuild:
-            php += "global $rebuild_rules;\n$rebuild_rules = true;\n"
-        rc, stdout, stderr = self.pfsense.phpshell(php + "sync_suricata_package_config();")
+        rc, stdout, stderr = sync_suricata(self.pfsense, self.needs_rule_rebuild())
         if self.params.get("start"):
             if rc:
                 self.module.fail_json(msg="Unable to sync the Suricata package configuration.", changed=True, stdout=stdout, stderr=stderr, rc=rc)
-            self._ensure_started()
+            self.ensure_started()
         return rc, stdout, stderr
 
-    def _ensure_started(self):
+    def ensure_started(self, changed=False):
         interface, uuid = self.result["interface"], self.result["uuid"]
         if not re.fullmatch(r"[a-zA-Z0-9_]+", interface) or not re.fullmatch(r"[0-9]+", uuid):
-            self.module.fail_json(msg="Starting Suricata requires a valid interface identifier and numeric UUID.", changed=self.result["changed"])
+            self.module.fail_json(msg="Starting Suricata requires a valid interface identifier and numeric UUID.", changed=changed or self.result["changed"])
         php = f"$interface = '{interface}';\n$uuid = '{uuid}';\n"
         php += """
 require_once('/usr/local/pkg/suricata/suricata.inc');
@@ -620,18 +646,15 @@ if (suricata_is_running($uuid, $device)) {
             self.result["changed"] = True
             self.result["commands"].append("start suricata_interface {0}".format(self._get_obj_name()))
         if status.get("error"):
-            self.module.fail_json(msg=status["error"], changed=self.result["changed"])
+            self.module.fail_json(msg=status["error"], changed=changed or self.result["changed"])
 
     def commit_changes(self):
-        for side in ("before", "after"):
-            if self.diff[side].get("configpassthru"):
-                self.diff[side] = dict(self.diff[side], configpassthru=REDACTED_CONFIG)
         if self.params.get("start"):
             if self.module.check_mode:
-                self._ensure_started()
+                self.ensure_started()
             elif not self.result["changed"]:
                 # A process-only change has no configuration to write.
-                self._ensure_started()
+                self.ensure_started()
                 self.module.exit_json(stdout="", stderr="", **self.result)
         super().commit_changes()
 

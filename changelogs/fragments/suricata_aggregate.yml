@@ -1,0 +1,2 @@
+minor_changes:
+  - pfsense_suricata_aggregate - manage interfaces and suppression lists together with a single configuration write and package sync.
