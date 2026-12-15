@@ -1,0 +1,17 @@
+ancestor: null
+releases:
+  0.1.0:
+    modules:
+    - description: Manage pfSense Suricata interfaces and suppression lists together.
+      name: pfsense_suricata_aggregate
+      namespace: ''
+    - description: Manage global Suricata settings on pfSense.
+      name: pfsense_suricata_global
+      namespace: ''
+    - description: Manage pfSense Suricata interface entries.
+      name: pfsense_suricata_interface
+      namespace: ''
+    - description: Manage pfSense Suricata suppression lists.
+      name: pfsense_suricata_suppress
+      namespace: ''
+    release_date: '2026-12-15'

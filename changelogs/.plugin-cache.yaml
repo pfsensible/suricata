@@ -1,0 +1,41 @@
+objects:
+  role: {}
+plugins:
+  become: {}
+  cache: {}
+  callback: {}
+  cliconf: {}
+  connection: {}
+  eda_event_filter: {}
+  eda_event_source: {}
+  filter: {}
+  httpapi: {}
+  inventory: {}
+  lookup: {}
+  module:
+    pfsense_suricata_aggregate:
+      description: Manage pfSense Suricata interfaces and suppression lists together
+      name: pfsense_suricata_aggregate
+      namespace: ''
+      version_added: 0.1.0
+    pfsense_suricata_global:
+      description: Manage global Suricata settings on pfSense
+      name: pfsense_suricata_global
+      namespace: ''
+      version_added: 0.1.0
+    pfsense_suricata_interface:
+      description: Manage pfSense Suricata interface entries
+      name: pfsense_suricata_interface
+      namespace: ''
+      version_added: 0.1.0
+    pfsense_suricata_suppress:
+      description: Manage pfSense Suricata suppression lists
+      name: pfsense_suricata_suppress
+      namespace: ''
+      version_added: 0.1.0
+  netconf: {}
+  shell: {}
+  strategy: {}
+  test: {}
+  vars: {}
+version: 0.1.0
